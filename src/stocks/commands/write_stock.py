@@ -27,8 +27,26 @@ def set_stock_for_product(product_id, quantity):
             session.flush() 
             session.commit()
   
+        product = session.execute(
+            text("""
+                SELECT name, sku, price
+                FROM products
+                WHERE id = :pid
+            """),
+            {"pid": product_id}
+        ).fetchone()
+
         r = get_redis_conn()
-        r.hset(f"stock:{product_id}", "quantity", quantity)
+
+        r.hset(
+            f"stock:{product_id}",
+            mapping={
+                "name": product.name,
+                "sku": product.sku,
+                "price": str(product.price),
+                "quantity": quantity
+            }
+        )
         return response_message
     except Exception as e:
         session.rollback()
@@ -80,16 +98,38 @@ def update_stock_redis(order_items, operation):
             else:
                 product_id = item['product_id']
                 quantity = item['quantity']
-            # TODO: ajoutez plus d'information sur l'article
+
             current_stock = r.hget(f"stock:{product_id}", "quantity")
             current_stock = int(current_stock) if current_stock else 0
+
+            session = get_sqlalchemy_session()
+
+            try:
+                product = session.execute(
+                    text("""
+                        SELECT name, sku, price
+                        FROM products
+                        WHERE id = :pid
+                    """),
+                    {"pid": product_id}
+                ).fetchone()
+            finally:
+                session.close()
             
             if operation == '+':
                 new_quantity = current_stock + quantity
             else:  
                 new_quantity = current_stock - quantity
             
-            pipeline.hset(f"stock:{product_id}", "quantity", new_quantity)
+            pipeline.hset(
+                f"stock:{product_id}",
+                mapping={
+                    "name": product.name,
+                    "sku": product.sku,
+                    "price": str(product.price),
+                    "quantity": new_quantity
+                }
+            )
         
         pipeline.execute()
     
@@ -101,7 +141,17 @@ def _populate_redis_from_mysql(redis_conn):
     session = get_sqlalchemy_session()
     try:
         stocks = session.execute(
-            text("SELECT product_id, quantity FROM stocks")
+            text("""
+                SELECT
+                    s.product_id,
+                    s.quantity,
+                    p.name,
+                    p.sku,
+                    p.price
+                FROM stocks s
+                JOIN products p
+                    ON s.product_id = p.id
+            """)
         ).fetchall()
 
         if not len(stocks):
@@ -110,10 +160,15 @@ def _populate_redis_from_mysql(redis_conn):
         
         pipeline = redis_conn.pipeline()
         
-        for product_id, quantity in stocks:
+        for product_id, quantity, name, sku, price in stocks:
             pipeline.hset(
-                f"stock:{product_id}", 
-                mapping={ "quantity": quantity }
+                f"stock:{product_id}",
+                mapping={
+                    "name": name,
+                    "sku": sku,
+                    "price": str(price),
+                    "quantity": quantity
+                }
             )
         
         pipeline.execute()
